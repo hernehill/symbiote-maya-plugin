@@ -11,7 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from symbiote_dcc.url_policy import NON_ASCII_HOST
 
-DEFAULT_SERVER = "http://localhost:4602"
+DEFAULT_SERVER = "https://skynet.domain.hernehill.com/"
 _AGENT_PORT = 4602
 _WEB_CHAT_PORT = 3000
 _PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")

@@ -14,7 +14,8 @@ with scope('config') as c:
     c.plugins.release_hook.hh_emailer.recipients = []
 
 requires = [
-    'maya'
+    'maya',
+    'certifi',
 ]
 
 private_build_requires = [
@@ -27,6 +28,7 @@ def commands():
     env.REZ_SYMBIOTE_MAYA_PLUGIN_ROOT = '{root}'
     env.PATH.append('{root}/bin')
     env.PYTHONPATH.append('{root}/src/python')
+    env.MAYA_MODULE_PATH.prepend('{root}')
 
 build_command = 'rez python {root}/rez_build.py'
 
