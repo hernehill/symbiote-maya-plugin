@@ -1,6 +1,6 @@
 name = 'symbiote_maya_plugin'
 
-version = '0.2.0.hh.1.0.0'
+version = '0.2.0.hh.1.0.1'
 
 authors = [
     'symbiote',
@@ -27,7 +27,7 @@ variants = [
 def commands():
     env.REZ_SYMBIOTE_MAYA_PLUGIN_ROOT = '{root}'
     env.PATH.append('{root}/bin')
-    env.PYTHONPATH.append('{root}/src/python')
+    env.PYTHONPATH.append('{root}/symbiote_chat/scripts')
     env.MAYA_MODULE_PATH.prepend('{root}')
 
 build_command = 'rez python {root}/rez_build.py'
