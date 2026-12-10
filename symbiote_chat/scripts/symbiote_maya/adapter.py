@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import maya.cmds as cmds
 from symbiote_dcc.adapter import DccAdapter
 
@@ -15,5 +17,7 @@ MAYA = DccAdapter(
     TOOLS,
     version_label(),
     "maya_scene_info",
+    # Linux Maya's Python has no certifi: its HTTPS trusts the Rocky/RHEL system store.
+    trust_base="certifi",
     host_version=lambda: cmds.about(version=True),
 )

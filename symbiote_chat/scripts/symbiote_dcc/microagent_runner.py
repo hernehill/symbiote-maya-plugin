@@ -18,7 +18,7 @@ from pathlib import Path
 
 from PySide6 import QtCore
 
-from symbiote_dcc.adapter import DccAdapter
+from symbiote_dcc.adapter import DccAdapter, TrustBase
 from symbiote_dcc.cli_version import (
     PARENT_WATCH_FEATURE,
     CliCheck,
@@ -26,6 +26,7 @@ from symbiote_dcc.cli_version import (
     label,
     missing_features,
     parse_version,
+    update_sentence,
 )
 from symbiote_dcc.net import dead_ca_paths
 from symbiote_dcc.tool_server import BIND_HOST
@@ -54,7 +55,7 @@ def find_cli() -> str | None:
     return shutil.which("symbiote", path=search)
 
 
-def check_cli(cli: str) -> CliCheck:
+def check_cli(cli: str, trust_base: TrustBase) -> CliCheck:
     """Run ``symbiote version`` once: why this CLI cannot be used (``None`` when it can), and its features."""
     try:
         run = subprocess.run(
@@ -67,16 +68,16 @@ def check_cli(cli: str) -> CliCheck:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return CliCheck(f"could not run {cli} ({type(exc).__name__})", frozenset())
     output = run.stdout + run.stderr
-    return CliCheck(_version_problem(cli, output), features(output))
+    return CliCheck(_version_problem(cli, output, trust_base), features(output))
 
 
-def _version_problem(cli: str, output: str) -> str | None:
+def _version_problem(cli: str, output: str, trust_base: TrustBase) -> str | None:
     version = parse_version(output)
     if version is None:
         return f"could not read the version of {cli}"
-    missing = missing_features(output)
+    missing = missing_features(output, trust_base)
     if missing:
-        return f"this CLI ({label(version)}) is missing {', '.join(missing)}; upgrade the symbiote CLI"
+        return f"this CLI ({label(version)}) is missing {', '.join(missing)}; {update_sentence(missing)}"
     return None
 
 
@@ -166,7 +167,7 @@ class MicroagentRunner(QtCore.QObject):
         if cli is None:
             self._say("off (symbiote CLI not found)")
             return None
-        check = check_cli(cli)
+        check = check_cli(cli, self._adapter.trust_base)
         if check.problem is not None:
             self._say(f"off ({check.problem})")
             return None
@@ -190,7 +191,10 @@ class MicroagentRunner(QtCore.QObject):
         config_path.write_text(config_text(self.agent_id, port, dcc, self._adapter.state_tool), encoding="utf-8")
         self.log_path = runtime / f"microagent-{os.getpid()}.log"
         environment = child_environment(os.environ, server, token, dcc=self._adapter.ui.display_name)
-        command = [cli, "--profile", profile, "microagent", "start", "--config", str(config_path)]
+        # The RHEL store is this DCC's trust base: the CLI trusts it too, so the panel's HTTPS and the
+        # microagent's trust the same anchors. A root option, so it goes before the subcommand.
+        trust = ["--trust-rhel-store"] if self._adapter.trust_base == "rhel-store" else []
+        command = [cli, "--profile", profile, *trust, "microagent", "start", "--config", str(config_path)]
         if watch_parent:
             # Quitting or crashing the DCC never reaches stop(): the CLI watches this PID and
             # exits with it (#2187). Older CLIs lack the option and are stopped by stop() only.

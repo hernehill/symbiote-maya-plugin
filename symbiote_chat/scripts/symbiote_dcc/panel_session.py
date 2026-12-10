@@ -22,7 +22,7 @@ from enum import Enum
 from typing import Any, Callable, Optional
 
 from symbiote_dcc import net
-from symbiote_dcc.adapter import DccAdapter
+from symbiote_dcc.adapter import DccAdapter, TrustBase
 from symbiote_dcc.credentials import Tokens
 
 # Mirrors the default of the server's SESSION_REUSE_GRACE_SECONDS (agent_mcp_server/settings.py):
@@ -62,6 +62,8 @@ class SessionAnswer:
     detail: str = ""
     # A local problem the call met after the server answered (the sign-out's file couldn't be cleared).
     problem: str = ""
+    # UNAVAILABLE because the server's certificate was refused; ``detail`` is then the whole sentence.
+    certificate: bool = False
 
 
 ReadCli = Callable[[], Optional[Tokens]]
@@ -103,7 +105,8 @@ def _failed(
         return SessionAnswer(outcome, presented=presented, detail=str(error))
     if isinstance(error, net.Redirected):
         return SessionAnswer(Outcome.UNAVAILABLE, presented=presented, detail=f"redirected to {error.host}")
-    return SessionAnswer(Outcome.UNAVAILABLE, presented=presented, detail=error.reason)
+    certificate = isinstance(error, net.CertificateRefused)
+    return SessionAnswer(Outcome.UNAVAILABLE, presented=presented, detail=error.reason, certificate=certificate)
 
 
 def _ended() -> SessionAnswer:
@@ -114,6 +117,7 @@ def _post(
     url: str,
     payload: Mapping[str, Any],
     profile: str,
+    trust_base: TrustBase,
     timeout: float,
     presented: str,
     *,
@@ -122,7 +126,7 @@ def _post(
 ) -> tuple[SessionAnswer, Mapping[str, Any]]:
     """POST and map the reply. Returns the answer and the JSON body (empty when there was none)."""
     try:
-        status, body = net.post_json(url, dict(payload), timeout, profile, headers=headers or {})
+        status, body = net.post_json(url, dict(payload), timeout, profile, trust_base, headers=headers or {})
     except (net.Unreachable, net.BadReply, net.Redirected) as error:
         return _failed(error, presented, empty_ok=empty_ok), {}
     outcome = outcome_for(status, body)
@@ -141,7 +145,12 @@ def _bearer_answer(answer: SessionAnswer) -> SessionAnswer:
 
 
 def mint_panel_session(
-    server: str, profile: str, read_cli: ReadCli, user_agent: str, timeout: float = _DEFAULT_TIMEOUT
+    server: str,
+    profile: str,
+    trust_base: TrustBase,
+    read_cli: ReadCli,
+    user_agent: str,
+    timeout: float = _DEFAULT_TIMEOUT,
 ) -> SessionAnswer:
     """Start a panel session, a child of the CLI's, presenting the CLI refresh token (never rotated)."""
     cli = read_cli()
@@ -151,6 +160,7 @@ def mint_panel_session(
         f"{server}{_PANEL_PATH}",
         {"refresh_token": cli.refresh},
         profile,
+        trust_base,
         timeout,
         cli.refresh,
         headers={"User-Agent": user_agent},
@@ -163,45 +173,65 @@ def mint_panel_session(
     return SessionAnswer(Outcome.OK, tokens=Tokens(access, refresh), family_id=family, presented=cli.refresh)
 
 
-def check_cli_session(server: str, profile: str, read_cli: ReadCli, timeout: float = _DEFAULT_TIMEOUT) -> SessionAnswer:
+def check_cli_session(
+    server: str, profile: str, trust_base: TrustBase, read_cli: ReadCli, timeout: float = _DEFAULT_TIMEOUT
+) -> SessionAnswer:
     """Whether the CLI session is still live (204), without issuing anything."""
     cli = read_cli()
     if cli is None:
         return _ended()
     answer, _ = _post(
-        f"{server}{_CHECK_PATH}", {"refresh_token": cli.refresh}, profile, timeout, cli.refresh, empty_ok=True
+        f"{server}{_CHECK_PATH}",
+        {"refresh_token": cli.refresh},
+        profile,
+        trust_base,
+        timeout,
+        cli.refresh,
+        empty_ok=True,
     )
     return answer
 
 
-def revoke_cli_session(server: str, profile: str, read_cli: ReadCli, timeout: float) -> SessionAnswer:
+def revoke_cli_session(
+    server: str, profile: str, trust_base: TrustBase, read_cli: ReadCli, timeout: float
+) -> SessionAnswer:
     """End the CLI session the file holds now."""
     cli = read_cli()
     if cli is None:
         return _ended()
     answer, _ = _post(
-        f"{server}{_REVOKE_PATH}", {"refresh_token": cli.refresh}, profile, timeout, cli.refresh, empty_ok=True
+        f"{server}{_REVOKE_PATH}",
+        {"refresh_token": cli.refresh},
+        profile,
+        trust_base,
+        timeout,
+        cli.refresh,
+        empty_ok=True,
     )
     return answer
 
 
-def revoke_session(server: str, profile: str, refresh: str, timeout: float) -> SessionAnswer:
+def revoke_session(server: str, profile: str, trust_base: TrustBase, refresh: str, timeout: float) -> SessionAnswer:
     """End the session ``refresh`` belongs to.
 
     Only for a refresh token the panel holds in memory and never stored: the chat's, read once from
     the page, or the CLI pair of a panel login that lost to the terminal.
     """
-    answer, _ = _post(f"{server}{_REVOKE_PATH}", {"refresh_token": refresh}, profile, timeout, refresh, empty_ok=True)
+    answer, _ = _post(
+        f"{server}{_REVOKE_PATH}", {"refresh_token": refresh}, profile, trust_base, timeout, refresh, empty_ok=True
+    )
     return answer
 
 
-def list_sessions(server: str, profile: str, read_cli: ReadCli, timeout: float = _DEFAULT_TIMEOUT) -> SessionAnswer:
+def list_sessions(
+    server: str, profile: str, trust_base: TrustBase, read_cli: ReadCli, timeout: float = _DEFAULT_TIMEOUT
+) -> SessionAnswer:
     """The person's live sessions, one row each, from the CLI access token read now."""
     cli = read_cli()
     if cli is None:
         return _ended()
     try:
-        status, body = net.get_json(f"{server}{_LIST_PATH}", timeout, profile, cli.access)
+        status, body = net.get_json(f"{server}{_LIST_PATH}", timeout, profile, trust_base, cli.access)
     except (net.Unreachable, net.BadReply, net.Redirected) as error:
         return _failed(error, None, empty_ok=False)
     answer = _bearer_answer(SessionAnswer(outcome_for(status, body), detail=_error_detail(status, body)))
@@ -213,7 +243,9 @@ def list_sessions(server: str, profile: str, read_cli: ReadCli, timeout: float =
     return SessionAnswer(Outcome.OK, rows=tuple(rows))
 
 
-def revoke_family(server: str, profile: str, family_id: str, read_cli: ReadCli, timeout: float) -> SessionAnswer:
+def revoke_family(
+    server: str, profile: str, trust_base: TrustBase, family_id: str, read_cli: ReadCli, timeout: float
+) -> SessionAnswer:
     """End one of the person's sessions by id, with the CLI access token read now.
 
     ``session_not_found`` means it is gone already (OK); any other 404 is an old server.
@@ -229,6 +261,7 @@ def revoke_family(server: str, profile: str, family_id: str, read_cli: ReadCli, 
         f"{server}{_LIST_PATH}/{family}/revoke",
         {},
         profile,
+        trust_base,
         timeout,
         "",
         headers={"Authorization": f"Bearer {cli.access}"},

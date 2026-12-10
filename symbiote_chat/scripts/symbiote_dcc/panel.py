@@ -7,6 +7,7 @@ crashes mid-rotation can't get the CLI's session revoked as theft.
 
 from __future__ import annotations
 
+import functools
 import logging
 import threading
 import time
@@ -15,7 +16,8 @@ from typing import Callable
 
 from PySide6 import QtCore, QtWidgets
 
-from symbiote_dcc.adapter import DccAdapter
+from symbiote_dcc import net
+from symbiote_dcc.adapter import DccAdapter, TrustBase
 from symbiote_dcc.chat_view import ChatView
 from symbiote_dcc.consent import POLICY
 from symbiote_dcc.credentials import CredentialStore, Tokens
@@ -88,16 +90,52 @@ _WAITING = "waiting for the studio's settings"
 _NO_SETTINGS = "no studio settings: read tools only"
 # Workers still running when their panel closed (see session_worker): fetches and session calls.
 _UNFINISHED_WORKERS = UNFINISHED_WORKERS
+# Chromium's ERR_CERT_AUTHORITY_INVALID, the missing-CA case. Every other code in the certificate
+# domain (a name mismatch, expiry, revocation, an obsolete TLS version) is the server's to fix.
+CERT_AUTHORITY_INVALID = -202
 
 
-def _revoke_listed_orphans(server: str, profile: str, read_cli: ReadCli, families: list[str]) -> None:
+def _server_certificate(host: str, port: int, *, profile: str, base: TrustBase) -> bytes:
+    """``net.server_certificate``, looked up when called (a test patches it on ``net``)."""
+    return net.server_certificate(host, port, profile, base)
+
+
+def certificate_notice(
+    trust_base: TrustBase, host: str, code: int, error: str, display_name: str, checked: str = ""
+) -> str:
+    """Why the chat page can't open, for a load Chromium refused for its certificate (R3).
+
+    QtWebEngine trusts the system store only, but the chat view checks a refused certificate of
+    web-chat's own origin with the panel's own context, and accepts it on a match. ``checked`` is
+    what that check found, as a sentence with its fix ("" when no check ran: another site, such as
+    an identity provider, or an error the check doesn't take); then only the system store helps.
+    """
+    if code != CERT_AUTHORITY_INVALID:
+        return (
+            f"The chat page can't open: the certificate of {host} isn't valid ({error}). "
+            "Ask IT to fix the server's certificate."
+        )
+    if checked:
+        return f"The chat page can't open. {checked}"
+    refused = f"The chat page can't open: this computer doesn't trust the certificate of {host} ({error})."
+    if trust_base == "rhel-store":
+        return (
+            f"{refused} The chat page trusts only the system's certificate store for that site. Ask IT to "
+            f"install your studio's CA certificate with update-ca-trust, then restart {display_name}."
+        )
+    return f"{refused} Ask IT to make this computer trust it, then restart {display_name}."
+
+
+def _revoke_listed_orphans(
+    server: str, profile: str, trust_base: TrustBase, read_cli: ReadCli, families: list[str]
+) -> None:
     """Revoke each family the server lists as a panel child of this CLI sign-in; nothing else.
 
     A record can name a session that is no longer a child of this sign-in (the CLI signed in
     again, or as someone else): that one is only forgotten. Failures are logged, never raised:
     a session left behind ends on its own once idle.
     """
-    listed = list_sessions(server, profile, read_cli)
+    listed = list_sessions(server, profile, trust_base, read_cli)
     if listed.outcome is not Outcome.OK:
         logger.warning("Symbiote: couldn't list sessions to end a closed panel's (%s)", listed.detail or listed.outcome)
         return
@@ -114,12 +152,14 @@ def _revoke_listed_orphans(server: str, profile: str, read_cli: ReadCli, familie
         if family not in children:
             logger.info("Symbiote: a closed panel's session %s is not this sign-in's; forgetting it", family)
             continue
-        answer = revoke_family(server, profile, family, read_cli, _REVOKE_TIMEOUT_SECONDS)
+        answer = revoke_family(server, profile, trust_base, family, read_cli, _REVOKE_TIMEOUT_SECONDS)
         if answer.outcome is not Outcome.OK:
             logger.warning("Symbiote: couldn't end a closed panel's session (%s)", answer.detail or answer.outcome)
 
 
-def _revoke_orphans(server: str, profile: str, read_cli: ReadCli, directory: Path, dcc: str) -> None:
+def _revoke_orphans(
+    server: str, profile: str, trust_base: TrustBase, read_cli: ReadCli, directory: Path, dcc: str
+) -> None:
     """End the sessions of this profile's panels that closed without ending theirs (a crash, a kill).
 
     Runs on the session worker before the mint. The list and the revoke use the CLI's access
@@ -136,7 +176,7 @@ def _revoke_orphans(server: str, profile: str, read_cli: ReadCli, directory: Pat
     try:
         families = [orphan.family_id for orphan in orphans if orphan.family_id is not None]
         if families:
-            _revoke_listed_orphans(server, profile, read_cli, families)
+            _revoke_listed_orphans(server, profile, trust_base, read_cli, families)
     except Exception:  # cleanup is best effort: the chat opens either way
         logger.exception("Symbiote: ending a closed panel's session failed")
     finally:
@@ -147,9 +187,9 @@ def _revoke_orphans(server: str, profile: str, read_cli: ReadCli, directory: Pat
                 logger.warning("Symbiote: couldn't discard %s: %s", orphan.path, exc)
 
 
-def _revoke_replaced(server: str, profile: str, read_cli: ReadCli, family_id: str) -> None:
+def _revoke_replaced(server: str, profile: str, trust_base: TrustBase, read_cli: ReadCli, family_id: str) -> None:
     """End the child session a new mint replaces. Anything but OK is logged: the mint goes ahead."""
-    answer = revoke_family(server, profile, family_id, read_cli, _REPLACED_REVOKE_SECONDS)
+    answer = revoke_family(server, profile, trust_base, family_id, read_cli, _REPLACED_REVOKE_SECONDS)
     if answer.outcome is not Outcome.OK:
         logger.warning("Symbiote: couldn't end the panel's previous session (%s)", answer.detail or answer.outcome)
 
@@ -172,11 +212,20 @@ class TiersWorker(QtCore.QThread):
     fetched = QtCore.Signal(int, object)
     released = QtCore.Signal(object)
 
-    def __init__(self, generation: int, server: str, profile: str, access_token: str, parent: QtCore.QObject) -> None:
+    def __init__(
+        self,
+        generation: int,
+        server: str,
+        profile: str,
+        trust_base: TrustBase,
+        access_token: str,
+        parent: QtCore.QObject,
+    ) -> None:
         super().__init__(parent)
         self.generation = generation  # the sign-in it was asked for
         self._server = server
         self._profile = profile
+        self._trust_base = trust_base
         self._access_token = access_token
         # The worker lives on the main thread, so Qt queues this there, after run() has returned.
         self.finished.connect(self._release)
@@ -188,7 +237,9 @@ class TiersWorker(QtCore.QThread):
 
     def run(self) -> None:
         try:
-            outcome = fetch_server_tiers(self._server, self._profile, self._access_token, _FETCH_TIMEOUT_SECONDS)
+            outcome = fetch_server_tiers(
+                self._server, self._profile, self._trust_base, self._access_token, _FETCH_TIMEOUT_SECONDS
+            )
         except Exception:  # a worker thread has nowhere else to report: logged, shown, retried
             logger.exception("Symbiote: the tool tiers fetch failed unexpectedly")
             outcome = TiersFetch(None, UNREACHABLE_STATUS, True)
@@ -205,10 +256,12 @@ class _ClickableLabel(QtWidgets.QLabel):
         super().mouseReleaseEvent(event)
 
 
-def _end_chat_session(server: str, profile: str, family_id: str, read_cli: ReadCli, record: Path) -> None:
+def _end_chat_session(
+    server: str, profile: str, trust_base: TrustBase, family_id: str, read_cli: ReadCli, record: Path
+) -> None:
     """Close's thread body: end the chat's session; on OK delete this instance's record, else keep it."""
     try:
-        answer = revoke_family(server, profile, family_id, read_cli, CLOSE_REVOKE_SECONDS)
+        answer = revoke_family(server, profile, trust_base, family_id, read_cli, CLOSE_REVOKE_SECONDS)
     except Exception:  # a thread nobody joins: log it, the record stays for the next open
         logger.warning("Symbiote: ending the chat's session at close failed; the next open ends it", exc_info=True)
         return
@@ -225,6 +278,7 @@ class SymbioteChatPanel(QtWidgets.QWidget, PanelSignIn):
         super().__init__()
         self._adapter = adapter
         self._clock = clock
+        net.use_dcc_name(adapter.ui.display_name)  # a refused CA variable names this DCC's launcher
         self._minted_at: float | None = None  # the clock at the last OK mint, open or Continue
         self._family_id: str | None = None  # the child session the chat shows, from the last OK mint
         # (server, profile) that child was minted under: a later failed sign-in elsewhere changes the
@@ -391,7 +445,8 @@ class SymbioteChatPanel(QtWidgets.QWidget, PanelSignIn):
             return
         if tokens is None:
             return  # signed out: sign-in fetches again
-        worker = TiersWorker(self._tiers_generation, self._settings.server, self._settings.profile, tokens.access, self)
+        settings, trust_base = self._settings, self._adapter.trust_base
+        worker = TiersWorker(self._tiers_generation, settings.server, settings.profile, trust_base, tokens.access, self)
         worker.fetched.connect(self._on_tiers_fetched)
         worker.released.connect(self._forget_fetch)
         self._tiers_workers = [*self._tiers_workers, worker]
@@ -538,15 +593,18 @@ class SymbioteChatPanel(QtWidgets.QWidget, PanelSignIn):
             return
         server, profile, store = self._settings.server, self._settings.profile, self._store
         directory, dcc, user_agent, lease = self._config_dir, self._adapter.name, self._user_agent, self._lease
+        trust_base = self._adapter.trust_base
 
         def read_cli() -> Tokens | None:
             return store.current_tokens(profile, server)
 
         def call() -> SessionAnswer:
-            _revoke_orphans(server, profile, read_cli, directory, dcc)
+            _revoke_orphans(server, profile, trust_base, read_cli, directory, dcc)
             if replaces is not None:
-                _revoke_replaced(server, profile, read_cli, replaces)
-            answer = with_superseded_retry(lambda: mint_panel_session(server, profile, read_cli, user_agent), read_cli)
+                _revoke_replaced(server, profile, trust_base, read_cli, replaces)
+            answer = with_superseded_retry(
+                lambda: mint_panel_session(server, profile, trust_base, read_cli, user_agent), read_cli
+            )
             if answer.outcome is Outcome.OK and answer.family_id is not None:
                 # Here, not in the panel's slot: Qt drops a queued answer to a panel destroyed meanwhile,
                 # and an unrecorded child could never be ended. After close the lock is gone, so the
@@ -634,12 +692,24 @@ class SymbioteChatPanel(QtWidgets.QWidget, PanelSignIn):
         # The chat names the workstation only when the tools are on (#2168): a panel whose
         # microagent never started would send an id the server can only ignore and log.
         self._chat_generation += 1
-        self._chat = ChatView(web_url, self, workstation=self._workstation)
+        # The chat page trusts what the panel trusts: a certificate Chromium refuses is checked with
+        # the panel's own context (net.server_certificate), so a CA named in config opens it too.
+        check = functools.partial(_server_certificate, profile=self._settings.profile, base=self._adapter.trust_base)
+        self._chat = ChatView(web_url, self, workstation=self._workstation, certificate_check=check)
         self._stack.addWidget(self._chat)
         self._stack.setCurrentWidget(self._chat)
         self._reload.setVisible(True)
         self._chat.chatEnded.connect(self._on_chat_ended)
+        # Bound to this chat: a refusal from a chat discarded since must not show on the next one.
+        self._chat.certificateRefused.connect(functools.partial(self._on_certificate_refused, self._chat))
         self._chat.open_session(tokens)
+
+    def _on_certificate_refused(self, chat: ChatView, host: str, code: int, error: str, checked: str) -> None:
+        if chat is self._chat:
+            notice = certificate_notice(
+                self._adapter.trust_base, host, code, error, self._adapter.ui.display_name, checked
+            )
+            chat.show_certificate_notice(host, notice)
 
     def _reload_chat(self) -> None:
         """Reload the chat; from a notice (the chat ended, or never kept its sign-in) open a new one instead."""
@@ -688,7 +758,7 @@ class SymbioteChatPanel(QtWidgets.QWidget, PanelSignIn):
 
         thread = threading.Thread(
             target=_end_chat_session,
-            args=(server, profile, family, read_cli, lease.record_path),
+            args=(server, profile, self._adapter.trust_base, family, read_cli, lease.record_path),
             name="symbiote-close-revoke",
             daemon=True,
         )

@@ -1,6 +1,6 @@
 name = 'symbiote_maya_plugin'
 
-version = '0.2.0.hh.1.0.1'
+version = '0.3.0.hh.1.0.0'
 
 authors = [
     'symbiote',

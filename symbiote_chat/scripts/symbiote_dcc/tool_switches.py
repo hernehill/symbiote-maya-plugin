@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from symbiote_dcc.adapter import TrustBase
 from symbiote_dcc.mcp_protocol import READ, AllowedTiers
 from symbiote_dcc.net import BadReply, Redirected, Unreachable, get_json
 from symbiote_dcc.settings import config_dir
@@ -141,10 +142,12 @@ def _stale_sign_in() -> TiersFetch:
     return TiersFetch(None, STALE_SIGN_IN_STATUS, True, stale_sign_in=True)
 
 
-def fetch_server_tiers(server: str, profile: str, access_token: str, timeout: float) -> TiersFetch:
+def fetch_server_tiers(
+    server: str, profile: str, trust_base: TrustBase, access_token: str, timeout: float
+) -> TiersFetch:
     """Ask ``server`` which tiers the studio allows. Blocks: never call it on the DCC's main thread."""
     try:
-        status, body = get_json(server + TIERS_PATH, timeout, profile, access_token)
+        status, body = get_json(server + TIERS_PATH, timeout, profile, trust_base, access_token)
     except BadReply as exc:
         if exc.status == _NOT_FOUND:
             return TiersFetch(None, UNSUPPORTED_STATUS, False)

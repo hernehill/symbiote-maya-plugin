@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import urllib.parse
 from collections import deque
 from collections.abc import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtWebEngineCore import (
+    QWebEngineCertificateError,
     QWebEngineLoadingInfo,
     QWebEnginePage,
     QWebEngineProfile,
@@ -17,6 +20,7 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+from symbiote_dcc import net
 from symbiote_dcc.credentials import Tokens
 from symbiote_dcc.url_policy import (
     Navigation,
@@ -51,6 +55,11 @@ _CONSOLE_LINES_KEPT = 200
 # localStorage is per origin, so it is the same store in every world.
 _ISOLATED_WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld
 _LoadStatus = QWebEngineLoadingInfo.LoadStatus
+_AUTHORITY_INVALID = QWebEngineCertificateError.Type.CertificateAuthorityInvalid
+# The panel's own TLS check of a host and port: the server's certificate (DER) as the panel's context
+# verified it, or ``net.Unreachable`` (net.server_certificate, bound to the panel's profile and base).
+CertificateCheck = Callable[[str, int], bytes]
+_ErrorDomain = QWebEngineLoadingInfo.ErrorDomain
 
 # ChatView.chatEnded's reasons.
 LOGIN_ROUTE = "login_route"  # web-chat landed on /login
@@ -112,17 +121,38 @@ class _ExternalLinkPage(QWebEnginePage):
         return False
 
 
+def _run_in_thread(job: Callable[[], None]) -> None:
+    threading.Thread(target=job, name="symbiote-certificate-check", daemon=True).start()
+
+
 class _ChatPage(QWebEnginePage):
     """Keeps web-chat in the panel; clicked web links go to the system browser."""
 
-    def __init__(self, profile: QWebEngineProfile, origin: str, parent: QtCore.QObject):
+    # (the deferred QWebEngineCertificateError, None to accept or why it is refused); emitted by the
+    # check's thread, delivered on the main thread, where the page lives.
+    certificateChecked = QtCore.Signal(object, object)
+
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        origin: str,
+        parent: QtCore.QObject,
+        certificate_check: CertificateCheck | None = None,
+    ):
         super().__init__(profile, parent)
         self.origin = origin  # canonical_origin() of web-chat
+        self._certificate_check = certificate_check
+        self.run_check: Callable[[Callable[[], None]], None] = _run_in_thread
+        self._deferred: list = []  # errors waiting on a check, held until decided
+        # What the last check of web-chat's own certificate found ("" when none refused): the notice's text.
+        self.refusal = ""
+        self.certificateChecked.connect(self._on_certificate_checked)
         # Backstop for acceptNavigationRequest: Chromium itself never hands an unknown
         # scheme to the OS. The profile sets it too, for pages made from it.
         _refuse_unknown_schemes(self.settings())
         self._allow_script_windows(False)
         self.urlChanged.connect(self._on_url_changed)
+        self.certificateError.connect(self._on_certificate_error)
         self.console_lines: deque[str] = deque(maxlen=_CONSOLE_LINES_KEPT)
         # Set by ChatView: told when an unclicked navigation off web-chat was refused.
         self.on_leave_refused: Callable[[], None] | None = None
@@ -137,6 +167,86 @@ class _ChatPage(QWebEnginePage):
 
     def _on_url_changed(self, url: QtCore.QUrl) -> None:
         self._allow_script_windows(is_web_chat_url(_encoded(url), self.origin))
+
+    def _on_certificate_error(self, error) -> None:
+        """Chromium refused a certificate. Accept it only if the panel's own TLS context trusts it.
+
+        QtWebEngine trusts the system store only; the panel also trusts a CA named in config
+        (``ca_cert``, ``SYMBIOTE_CA_CERT``, the CA variables). For an unknown authority on web-chat's
+        own origin, overridable, the decision waits on a handshake made with the panel's context
+        (off the main thread): accepted only if it verifies and returns the certificate Chromium
+        was shown. Anything else is rejected, and logged: a sub-resource's refusal never reaches
+        loadingChanged, so the log is all that shows it; a main frame's also fails its load, and
+        ChatView shows the certificate notice.
+        """
+        url = error.url()
+        chain = error.certificateChain()
+        shown = bytes(chain[0].toDer()) if chain else b""
+        if self._same_origin(url):
+            self.refusal = ""  # a new error on web-chat: an older check's finding no longer applies
+        if not self._may_check(error, url, shown):
+            error.rejectCertificate()
+            logger.warning("Refused the certificate of %s: %s", url.host(), error.description())
+            return
+        check = self._certificate_check
+        assert check is not None  # _may_check
+        # Web-chat's configured name, never url.host(): Qt shows an xn-- host in Unicode, which Python's
+        # IDNA 2003 encodes elsewhere (faß -> fass), so the panel would verify another site's certificate.
+        origin = urllib.parse.urlsplit(self.origin)
+        host, port = origin.hostname or "", origin.port or 443
+        error.defer()
+        self._deferred.append(error)
+
+        def run() -> None:
+            try:
+                seen = check(host, port)
+                problem = (
+                    None
+                    if seen == shown
+                    else (
+                        f"The certificate of {host} the chat page was shown isn't the one the panel's own check "
+                        "was shown. Ask IT to check the server's certificates."
+                    )
+                )
+            except net.Unreachable as exc:
+                problem = exc.reason
+            except Exception as exc:  # a bug in the check must refuse, never leave the page waiting
+                problem = f"The panel's check of {host} failed ({type(exc).__name__})."
+            try:
+                self.certificateChecked.emit(error, problem)
+            except RuntimeError:  # the chat was closed (its page deleted) while the check ran
+                logger.info("The chat closed before its certificate check finished (%s)", host)
+
+        try:
+            self.run_check(run)
+        except Exception as exc:
+            self._on_certificate_checked(error, f"The panel couldn't check the certificate of {host} ({exc}).")
+
+    def _same_origin(self, url: QtCore.QUrl) -> bool:
+        try:
+            return canonical_origin(_encoded(url)) == self.origin
+        except ValueError:
+            return False
+
+    def _may_check(self, error, url: QtCore.QUrl, shown: bytes) -> bool:
+        if self._certificate_check is None or not shown:
+            return False
+        if error.type() != _AUTHORITY_INVALID or not error.isOverridable():
+            return False
+        return self._same_origin(url)
+
+    def _on_certificate_checked(self, error, problem: str | None) -> None:
+        if error in self._deferred:
+            self._deferred.remove(error)
+        host = error.url().host()
+        if problem is None:
+            self.refusal = ""
+            error.acceptCertificate()
+            logger.info("Accepted the certificate of %s: the panel's own TLS check verified it", host)
+        else:
+            self.refusal = problem
+            error.rejectCertificate()
+            logger.warning("Refused the certificate of %s: %s", host, problem)
 
     def _allow_script_windows(self, allow: bool) -> None:
         # web-chat opens attachment previews and connector sign-in after an await, when
@@ -184,6 +294,10 @@ class ChatView(QtWidgets.QWidget):
     """
 
     chatEnded = QtCore.Signal(str)
+    # (host, Chromium's error code, Qt's error text, what the panel's own check found or "" when none
+    # ran): a main-frame load refused for its certificate, web-chat's or an identity provider's it
+    # redirected to. The panel picks the notice's text.
+    certificateRefused = QtCore.Signal(str, int, str, str)
 
     def __init__(
         self,
@@ -191,6 +305,7 @@ class ChatView(QtWidgets.QWidget):
         parent: QtWidgets.QWidget,
         *,
         workstation: str | None = None,
+        certificate_check: CertificateCheck | None = None,
     ) -> None:
         super().__init__(parent)
         # One serialization of web-chat's origin for the seed and the navigation
@@ -205,7 +320,7 @@ class ChatView(QtWidgets.QWidget):
         self._web_profile = QWebEngineProfile(self)
         _refuse_unknown_schemes(self._web_profile.settings())
         self._web_profile.downloadRequested.connect(self._save_download)
-        self._page = _ChatPage(self._web_profile, self._origin, self)
+        self._page = _ChatPage(self._web_profile, self._origin, self, certificate_check)
         self._view = QWebEngineView(self)
         self._view.setPage(self._page)
         self._page.on_leave_refused = lambda: self._check_presence(LEFT_WEB_CHAT)
@@ -218,7 +333,10 @@ class ChatView(QtWidgets.QWidget):
         # The panel has no address bar: say so when a redirect leaves web-chat.
         self._away_banner = QtWidgets.QLabel(self)
         self._away_banner.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self._away_banner.setWordWrap(True)  # a docked pane is narrow; the fix is at the end of the notice
         self._away_banner.setVisible(False)
+        # The host whose certificate the banner explains, until web-chat loads or another host does.
+        self._certificate_host: str | None = None
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._away_banner)
@@ -259,15 +377,34 @@ class ChatView(QtWidgets.QWidget):
     def _on_web_chat(self) -> bool:
         return is_web_chat_url(_encoded(self._page.url()), self._origin)
 
+    def show_certificate_notice(self, host: str, text: str) -> None:
+        """Say why the chat page can't open, in place of the page, until web-chat or another host loads.
+
+        Chromium's own error page ("This site can't be reached") would contradict the notice, so the
+        view is hidden while it shows.
+        """
+        self._certificate_host = host
+        self._away_banner.setText(text)
+        self._away_banner.setVisible(True)
+        self._view.setVisible(False)
+
+    def _clear_certificate_notice(self) -> None:
+        self._certificate_host = None
+        self._away_banner.setVisible(False)
+        self._view.setVisible(True)
+
     def _on_url_changed(self, url: QtCore.QUrl) -> None:
         self._next_navigation()
         away = not is_web_chat_url(_encoded(url), self._origin)
-        if away:
-            self._away_banner.setText(
-                f"Showing {url.host()}, not Symbiote. Don't enter a password unless you"
-                " expect this site. Reload returns to Symbiote."
-            )
-        self._away_banner.setVisible(away)
+        if self._certificate_host is not None and away and url.host() != self._certificate_host:
+            self._clear_certificate_notice()  # another site loads: the wrong-site warning wins
+        if self._certificate_host is None:
+            if away:
+                self._away_banner.setText(
+                    f"Showing {url.host()}, not Symbiote. Don't enter a password unless you"
+                    " expect this site. Reload returns to Symbiote."
+                )
+            self._away_banner.setVisible(away)
         if is_web_chat_login(_encoded(url), self._origin):
             self._end(LOGIN_ROUTE)
         elif not away:
@@ -379,6 +516,8 @@ class ChatView(QtWidgets.QWidget):
         if status == _LoadStatus.LoadSucceededStatus:
             self._page_ready = True
             if self._on_web_chat():
+                if self._certificate_host is not None:
+                    self._clear_certificate_notice()
                 self._check_presence()
                 # Seeded once. Seeding again would undo a sign-out made in web-chat when
                 # the identity provider redirects back to it.
@@ -387,7 +526,14 @@ class ChatView(QtWidgets.QWidget):
             status == _LoadStatus.LoadStoppedStatus and not self._page_ready
         ):
             self._page_ready = False
-            logger.error("web-chat did not load from %s (error %s)", self._origin, info.errorCode())
+            if status == _LoadStatus.LoadFailedStatus and info.errorDomain() == _ErrorDomain.CertificateErrorDomain:
+                # A warning, not an error: the panel's notice explains it, and a DCC shows an error in red.
+                logger.warning("web-chat did not load from %s (certificate error %s)", self._origin, info.errorCode())
+                refused = info.url()
+                found = self._page.refusal if self._page._same_origin(refused) else ""
+                self.certificateRefused.emit(refused.host(), info.errorCode(), info.errorString(), found)
+            else:
+                logger.error("web-chat did not load from %s (error %s)", self._origin, info.errorCode())
 
     def _next_navigation(self, *_args: object) -> None:
         self._navigation += 1

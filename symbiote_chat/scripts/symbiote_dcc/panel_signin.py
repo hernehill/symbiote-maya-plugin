@@ -43,7 +43,7 @@ from symbiote_dcc.settings import PanelSettings, save_settings, validated, web_u
 if TYPE_CHECKING:
     from PySide6 import QtWidgets
 
-    from symbiote_dcc.adapter import DccAdapter
+    from symbiote_dcc.adapter import DccAdapter, TrustBase
     from symbiote_dcc.chat_view import ChatView
     from symbiote_dcc.credentials import CredentialStore
     from symbiote_dcc.login_view import LoginView
@@ -120,6 +120,7 @@ class PanelSignIn:
             mode,
             self._settings.server,
             self._settings.profile,
+            self._adapter.trust_base,
             self._adapter.ui.display_name,
             self,  # the panel, a QObject
         )
@@ -176,10 +177,10 @@ class PanelSignIn:
 
     def _revoke_losing_login(self, refresh: str) -> None:
         """A terminal sign-in won: end the CLI session this login made, by value, on a worker; then open on the file's."""
-        server, profile = self._settings.server, self._settings.profile
+        server, profile, trust_base = self._settings.server, self._settings.profile, self._adapter.trust_base
         self._show_notice(OPENING)
         self._run_session_call(
-            lambda: revoke_session(server, profile, refresh, _LOSING_LOGIN_REVOKE_SECONDS),
+            lambda: revoke_session(server, profile, trust_base, refresh, _LOSING_LOGIN_REVOKE_SECONDS),
             self._on_losing_login_revoked,
         )
 
@@ -243,6 +244,7 @@ class PanelSignIn:
     def _check_cli(self, on_answer: Callable[[SessionAnswer, str, int], None]) -> None:
         """Ask on a worker whether the CLI session lives; ``on_answer(answer, email, chat generation)``."""
         server, profile, store = self._settings.server, self._settings.profile, self._store
+        trust_base = self._adapter.trust_base
 
         def read_cli() -> Tokens | None:
             return store.current_tokens(profile, server)  # read when the call runs, never a token held earlier
@@ -250,7 +252,7 @@ class PanelSignIn:
         email: list[str] = []
 
         def call() -> SessionAnswer:
-            answer = with_superseded_retry(lambda: check_cli_session(server, profile, read_cli), read_cli)
+            answer = with_superseded_retry(lambda: check_cli_session(server, profile, trust_base, read_cli), read_cli)
             if answer.outcome is Outcome.OK:
                 email.append(store.user_email(profile))  # under the credentials lock, off the main thread
             return answer
@@ -350,7 +352,7 @@ class PanelSignIn:
 
     def _end_sessions(self, chat_refresh: str | None, server: str, profile: str) -> None:
         """On a worker: end the chat's session by value (a 401 means it is already over), then the CLI's."""
-        store = self._store
+        store, trust_base = self._store, self._adapter.trust_base
         lease = self._lease
         record = lease.record_path if lease is not None else None
         self._sign_out_in_worker = True
@@ -358,7 +360,7 @@ class PanelSignIn:
         def call() -> SessionAnswer:
             # The file and the record are settled here, not in the panel's slot: Qt drops the answer of
             # a panel closed meanwhile (as Task 9's I1).
-            return _sign_out_server_half(server, profile, store, record, chat_refresh)
+            return _sign_out_server_half(server, profile, trust_base, store, record, chat_refresh)
 
         self._run_session_call(call, lambda answer: self._on_sign_out_answer(answer, profile))
 
@@ -378,7 +380,7 @@ class PanelSignIn:
         server, profile = minted_for if minted_for is not None else (self._settings.server, self._settings.profile)
         thread = threading.Thread(
             target=_finish_sign_out_after_close,
-            args=(server, profile, self._store),
+            args=(server, profile, self._adapter.trust_base, self._store),
             name="symbiote-close-sign-out",
             daemon=True,
         )
@@ -413,7 +415,7 @@ class PanelSignIn:
             self._login.show_status(problem)
 
 
-def _finish_sign_out_after_close(server: str, profile: str, store: CredentialStore) -> None:
+def _finish_sign_out_after_close(server: str, profile: str, trust_base: TrustBase, store: CredentialStore) -> None:
     """Close's thread for a pending Sign out: the CLI's session, then the file.
 
     No separate chat revoke: the page can't be read any more, and a revoke by family id needs the
@@ -425,7 +427,7 @@ def _finish_sign_out_after_close(server: str, profile: str, store: CredentialSto
     the server's session list.
     """
     try:
-        answer = _sign_out_server_half(server, profile, store, None, None)
+        answer = _sign_out_server_half(server, profile, trust_base, store, None, None)
     except Exception:
         logger.warning("Symbiote: the sign-out asked before close didn't finish; sign out again", exc_info=True)
         return
@@ -436,6 +438,7 @@ def _finish_sign_out_after_close(server: str, profile: str, store: CredentialSto
 def _sign_out_server_half(
     server: str,
     profile: str,
+    trust_base: TrustBase,
     store: CredentialStore,
     record: Path | None,
     chat_refresh: str | None,
@@ -454,11 +457,15 @@ def _sign_out_server_half(
     def read_cli() -> Tokens | None:
         return store.current_tokens(profile, server)
 
-    chat = None if chat_refresh is None else revoke_session(server, profile, chat_refresh, _SIGN_OUT_REVOKE_SECONDS)
+    chat = (
+        None
+        if chat_refresh is None
+        else revoke_session(server, profile, trust_base, chat_refresh, _SIGN_OUT_REVOKE_SECONDS)
+    )
     if chat is not None and chat.outcome not in (Outcome.OK, Outcome.ENDED):
         logger.info("Symbiote: the chat's session wasn't ended by value (%s); the CLI revoke ends it", chat.detail)
     cli = with_superseded_retry(
-        lambda: revoke_cli_session(server, profile, read_cli, _SIGN_OUT_REVOKE_SECONDS), read_cli
+        lambda: revoke_cli_session(server, profile, trust_base, read_cli, _SIGN_OUT_REVOKE_SECONDS), read_cli
     )
     cli_done = cli.outcome in (Outcome.OK, Outcome.ENDED)
     problem = _clear_stored_sign_in(store, profile, cli.presented) if cli_done else None

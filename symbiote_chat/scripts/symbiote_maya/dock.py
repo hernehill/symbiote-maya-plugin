@@ -2,7 +2,10 @@
 
 Maya docks a pane in a workspace control named after the widget, so the pane ``symbioteChat`` lives in
 ``symbioteChatWorkspaceControl``. The control's ``uiScript`` rebuilds the pane when Maya restarts with the
-pane in its layout (measured: it re-runs after a full relaunch).
+pane in its layout (measured: it re-runs after a full relaunch). Maya runs it behind the splash screen, before its
+main window is on screen, and a web view made in a docked control then crashes Maya in ``QWidget::createWinId``
+(measured: Maya 2026, Rocky 9). So ``restore()`` waits for the main window, floating or docked: no floating
+crash was seen in five starts, too few to rule one out.
 
 Closing the pane must shut its panel down, as closing Houdini's pane tab does. Maya reaches
 ``dockCloseEventTriggered`` only for a pane the mixin's ``show()`` built (``mayaMixin.workspaceControlClosed``
@@ -17,10 +20,12 @@ from typing import Any
 import maya.cmds as cmds
 from maya.app.general.mayaMixin import MayaQWidgetDockableMixin
 from maya.OpenMayaUI import MQtUtil
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 from symbiote_dcc.panel import SymbioteChatPanel
 
 from symbiote_maya.adapter import MAYA
+from symbiote_maya.ui import main_window_visible
 
 OBJECT_NAME = "symbioteChat"
 CONTROL = OBJECT_NAME + "WorkspaceControl"
@@ -30,6 +35,7 @@ MAIN_WINDOW = "MayaWindow"
 RESTORE_SCRIPT = "import symbiote_maya.dock as d; d.restore()"
 # The same kind of constant: Maya runs it when the artist closes the pane.
 CLOSE_SCRIPT = "import symbiote_maya.dock as d; d.on_close()"
+MAIN_WINDOW_POLL_MS = 250
 
 
 class ChatDock(MayaQWidgetDockableMixin, QWidget):
@@ -52,14 +58,21 @@ class ChatDock(MayaQWidgetDockableMixin, QWidget):
 
 
 class _Live:
-    """The one pane that is open, if any."""
+    """The one pane that is open, if any, and the timer of a restore waiting for Maya's main window."""
 
     dock: ChatDock | None = None
+    waiting: QTimer | None = None
 
 
 def live_dock() -> ChatDock | None:
     dock = _Live.dock
     return dock if dock is not None and not dock.closed else None
+
+
+def _stop_waiting() -> None:
+    if _Live.waiting is not None:
+        _Live.waiting.stop()
+        _Live.waiting = None
 
 
 def open_chat(*_unused: Any) -> None:
@@ -68,6 +81,7 @@ def open_chat(*_unused: Any) -> None:
     A control can outlive its pane (whether Maya deletes it on close isn't measured, and a layout-restored pane's
     retain flag comes from the saved workspace), so a control around a pane that was shut down is replaced.
     """
+    _stop_waiting()
     if cmds.workspaceControl(CONTROL, exists=True):
         if live_dock() is not None:
             cmds.workspaceControl(CONTROL, e=True, restore=True)
@@ -75,7 +89,7 @@ def open_chat(*_unused: Any) -> None:
         cmds.deleteUI(CONTROL)
     dock = ChatDock()
     _Live.dock = dock
-    dock.show(dockable=True, retain=False, uiScript=RESTORE_SCRIPT, closeCallback=CLOSE_SCRIPT)
+    dock.show(dockable=False, retain=False, uiScript=RESTORE_SCRIPT, closeCallback=CLOSE_SCRIPT)
 
 
 def _control_pointer(name: str) -> int:
@@ -87,9 +101,39 @@ def _control_pointer(name: str) -> int:
 
 
 def restore() -> None:
-    """Maya's layout restore (``RESTORE_SCRIPT``): put a pane into the control Maya made, unless one is open."""
-    if live_dock() is not None:
+    """Maya's layout restore (``RESTORE_SCRIPT``): put a pane into the control Maya made, unless one is open.
+
+    While Maya's main window is hidden (it can stay on its Home screen for hours) the control is left empty.
+    """
+    if live_dock() is not None or _Live.waiting is not None:
         return
+    if main_window_visible():
+        _fill_control()
+        return
+    if cmds.workspaceControl(CONTROL, exists=True):
+        # Closing the empty control must end the wait, and a retained control outlives its close.
+        cmds.workspaceControl(CONTROL, e=True, closeCommand=CLOSE_SCRIPT)
+    timer = QTimer()
+    timer.timeout.connect(_restore_when_shown)
+    _Live.waiting = timer
+    timer.start(MAIN_WINDOW_POLL_MS)
+
+
+def _restore_when_shown() -> None:
+    try:
+        gone = not cmds.workspaceControl(CONTROL, exists=True)
+        shown = not gone and main_window_visible()
+    except Exception:
+        _stop_waiting()  # once, not four times a second
+        raise
+    if gone:
+        _stop_waiting()
+    elif shown:
+        _stop_waiting()
+        _fill_control()
+
+
+def _fill_control() -> None:
     dock = ChatDock()
     _Live.dock = dock
     MQtUtil.addWidgetToMayaLayout(_control_pointer(dock.objectName()), _control_pointer(CONTROL))
@@ -99,14 +143,22 @@ def restore() -> None:
 
 def on_close() -> None:
     """Maya's close of the pane (``CLOSE_SCRIPT``): shut the open pane's panel down, once."""
+    _stop_waiting()
     dock = live_dock()
     if dock is not None:
         dock.dockCloseEventTriggered()
 
 
 def forget_layout(*_unused: Any) -> None:
-    """Drop the saved pane from the layout, so Maya doesn't try to rebuild it once the plugin is gone."""
-    cmds.workspaceControlState(CONTROL, remove=True)
+    """Close the pane and drop it from the layout, so Maya doesn't try to rebuild it once the plugin is gone.
+
+    Maya has a saved state only for a control that isn't open, and saves an open control again when it quits.
+    """
+    on_close()
+    if cmds.workspaceControl(CONTROL, exists=True):
+        cmds.deleteUI(CONTROL)
+    if cmds.workspaceControlState(CONTROL, exists=True):
+        cmds.workspaceControlState(CONTROL, remove=True)
 
 
 def install_menu() -> None:

@@ -30,7 +30,8 @@ docked, choose **Symbiote > Remove Symbiote Chat from the layout** first.
 ## Use
 
 Choose **Symbiote > Symbiote Chat**. The pane docks in Maya's layout, and comes back docked, signed in, when
-Maya restarts. **Symbiote > Remove Symbiote Chat from the layout** forgets the saved pane.
+Maya restarts. **Symbiote > Remove Symbiote Chat from the layout** closes the pane and forgets it, so it
+does not come back.
 
 A batch or render-farm Maya (`mayapy`, `maya -batch`) adds no menu and loads nothing of the plugin.
 

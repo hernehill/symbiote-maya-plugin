@@ -108,13 +108,38 @@ def _replace(source: str, target: Path) -> None:
             time.sleep(LOCK_POLL_SECONDS)
 
 
+def _sync_directory(directory: Path) -> None:
+    # Windows can't open a directory to sync it; NTFS journals the rename. Runs after the
+    # rename, so an error here means the new file is in place but may not survive a crash.
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except PermissionError:  # a -wx directory: writable, so the rename worked, but unreadable
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):  # no dir sync: FUSE, sshfs
+            raise
+    finally:
+        os.close(fd)
+
+
 def write_atomically(path: Path, text: str, prefix: str = ".creds-") -> None:
-    """Replace ``path`` with ``text`` (UTF-8) through a 0600 temp file beside it. No fsync."""
+    """Replace ``path`` with ``text`` (UTF-8) through a 0600 temp file beside it.
+
+    The temp file is fsynced before the rename and the directory after it, so a power cut leaves
+    the old file or the new one, whole, and a returned write is on disk (macOS: not drive cache).
+    """
     handle, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=prefix)
     try:
         with os.fdopen(handle, "wb") as tmp:
             tmp.write(text.encode("utf-8"))
+            tmp.flush()
+            os.fsync(tmp.fileno())
         _replace(tmp_name, path)
     except BaseException:
         os.unlink(tmp_name)
         raise
+    _sync_directory(path.parent)

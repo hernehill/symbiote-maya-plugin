@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING, Any
 
 from symbiote_dcc import host_ssl, net
+from symbiote_dcc.adapter import TrustBase
 from symbiote_dcc.credentials import Tokens
 from symbiote_dcc.url_policy import is_safe_external_url
 
@@ -118,10 +119,12 @@ def _tokens_from(body: dict[str, Any]) -> Tokens:
 
 
 def _unreachable(server: str, exc: net.Unreachable) -> LoginFailed:
+    if isinstance(exc, net.CertificateRefused):  # the server was reached; its certificate was refused
+        return LoginFailed(exc.reason)
     return LoginFailed(f"Could not reach {server} ({exc.reason}).")
 
 
-def _context(server: str, profile: str) -> ssl.SSLContext | None:
+def _context(server: str, profile: str, trust_base: TrustBase) -> ssl.SSLContext | None:
     """One verifying context per sign-in (None for plain http), built before anything is sent.
 
     A refusal here is about the configured CAs, not the network, and says so.
@@ -129,7 +132,7 @@ def _context(server: str, profile: str) -> ssl.SSLContext | None:
     if not server.lower().startswith("https:"):
         return None
     try:
-        return net.tls_context(profile)
+        return net.tls_context(profile, trust_base)
     except net.Unreachable as exc:
         raise LoginFailed(f"Can't set up trust for {server}: {exc.reason}") from exc
 
@@ -137,12 +140,13 @@ def _context(server: str, profile: str) -> ssl.SSLContext | None:
 def _post(
     server: str,
     profile: str,
+    trust_base: TrustBase,
     path: str,
     payload: dict[str, str],
     context: ssl.SSLContext | None = None,
 ) -> tuple[int, dict[str, Any]]:
     try:
-        return net.post_json(f"{server}{path}", payload, _HTTP_TIMEOUT_SECONDS, profile, context)
+        return net.post_json(f"{server}{path}", payload, _HTTP_TIMEOUT_SECONDS, profile, trust_base, context)
     except net.Unreachable as exc:
         raise _unreachable(server, exc) from exc
     except net.Redirected as exc:
@@ -158,6 +162,7 @@ def _post(
 def browser_login(
     server: str,
     profile: str,
+    trust_base: TrustBase,
     open_url: Callable[[str], object],
     cancel: threading.Event,
     display_name: str,
@@ -166,7 +171,7 @@ def browser_login(
 
     The TLS context is built first: a CA problem found after the IdP flow would burn the code.
     """
-    context = _context(server, profile)
+    context = _context(server, profile, trust_base)
     callback = _CallbackServer(display_name)
     try:
         redirect = f"http://127.0.0.1:{callback.server_address[1]}/callback"
@@ -177,7 +182,7 @@ def browser_login(
         callback.server_close()
     if "error" in outcome:
         raise LoginFailed("Sign-in was refused. Contact your administrator.")
-    status, body = _post(server, profile, _CLI_EXCHANGE, {"code": outcome["code"]}, context)
+    status, body = _post(server, profile, trust_base, _CLI_EXCHANGE, {"code": outcome["code"]}, context)
     if status != 200:
         raise LoginFailed(f"The server refused the sign-in (HTTP {status}).")
     return _tokens_from(body)
@@ -191,15 +196,16 @@ def _sleep(seconds: float, cancel: threading.Event) -> None:
 def _poll_device_token(
     server: str,
     profile: str,
+    trust_base: TrustBase,
     device_code: str,
     interval: float,
     cancel: threading.Event,
     context: ssl.SSLContext | None = None,
 ) -> Tokens:
-    context = context or _context(server, profile)
+    context = context or _context(server, profile, trust_base)
     while True:
         _sleep(interval, cancel)
-        status, body = _post(server, profile, _DEVICE_TOKEN, {"device_code": device_code}, context)
+        status, body = _post(server, profile, trust_base, _DEVICE_TOKEN, {"device_code": device_code}, context)
         if status not in (200, 400):
             raise LoginFailed(f"The server answered HTTP {status} while waiting.")
         error = body.get("error")
@@ -215,10 +221,16 @@ def _poll_device_token(
             raise LoginFailed(f"Unexpected sign-in response: {error}")
 
 
-def device_login(server: str, profile: str, show_code: Callable[[str, str], object], cancel: threading.Event) -> Tokens:
+def device_login(
+    server: str,
+    profile: str,
+    trust_base: TrustBase,
+    show_code: Callable[[str, str], object],
+    cancel: threading.Event,
+) -> Tokens:
     """RFC 8628: show a code and link, then poll until someone approves it."""
-    context = _context(server, profile)
-    status, start = _post(server, profile, _DEVICE_AUTHORIZE, {}, context)
+    context = _context(server, profile, trust_base)
+    status, start = _post(server, profile, trust_base, _DEVICE_AUTHORIZE, {}, context)
     if status != 200:
         raise LoginFailed(f"The server cannot start device sign-in (HTTP {status}).")
     link = start.get("verification_uri_complete") or start["verification_uri"]
@@ -228,4 +240,6 @@ def device_login(server: str, profile: str, show_code: Callable[[str, str], obje
     if not isinstance(code, str) or not _USER_CODE.fullmatch(code):
         raise LoginFailed(UNSAFE_USER_CODE)
     show_code(link, code)
-    return _poll_device_token(server, profile, start["device_code"], float(start.get("interval") or 5), cancel, context)
+    return _poll_device_token(
+        server, profile, trust_base, start["device_code"], float(start.get("interval") or 5), cancel, context
+    )

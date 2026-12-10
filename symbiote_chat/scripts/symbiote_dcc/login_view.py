@@ -7,6 +7,7 @@ import webbrowser
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from symbiote_dcc.adapter import TrustBase
 from symbiote_dcc.credentials import Tokens
 from symbiote_dcc.login_flows import (
     UNSAFE_APPROVAL_LINK,
@@ -30,11 +31,20 @@ class LoginWorker(QtCore.QThread):
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
 
-    def __init__(self, mode: str, server: str, profile: str, display_name: str, parent: QtCore.QObject) -> None:
+    def __init__(
+        self,
+        mode: str,
+        server: str,
+        profile: str,
+        trust_base: TrustBase,
+        display_name: str,
+        parent: QtCore.QObject,
+    ) -> None:
         super().__init__(parent)
         self._mode = mode
         self._server = server
         self._profile = profile
+        self._trust_base = trust_base
         self._display_name = display_name
         self._cancel = threading.Event()
 
@@ -43,8 +53,10 @@ class LoginWorker(QtCore.QThread):
 
     def _login(self) -> Tokens:
         if self._mode == MODE_BROWSER:
-            return browser_login(self._server, self._profile, webbrowser.open, self._cancel, self._display_name)
-        return device_login(self._server, self._profile, self.deviceCode.emit, self._cancel)
+            return browser_login(
+                self._server, self._profile, self._trust_base, webbrowser.open, self._cancel, self._display_name
+            )
+        return device_login(self._server, self._profile, self._trust_base, self.deviceCode.emit, self._cancel)
 
     def run(self) -> None:
         try:

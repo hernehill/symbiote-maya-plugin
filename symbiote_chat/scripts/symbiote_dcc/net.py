@@ -1,31 +1,29 @@
 """JSON over ``urllib``, verified like ``requests`` and the CLI.
 
-Maya's Python has no ``requests``, and neither mayapy nor hython verifies HTTPS with
-the default context (CERTIFICATE_VERIFY_FAILED), so sign-in uses ``urllib`` with a
-context built on ``certifi``'s bundle. Verification is never turned off: a failure is
-``Unreachable``.
+Maya's Python has no ``requests``, and neither mayapy nor hython verifies HTTPS with the default
+context (CERTIFICATE_VERIFY_FAILED), so sign-in uses ``urllib`` with a context built on a trust base
+the DCC declares (``DccAdapter.trust_base``), never on what is importable: ``"certifi"``, the bundle
+the DCC's Python ships (Houdini everywhere, Maya on macOS), or ``"rhel-store"``, the Rocky/RHEL
+system store (Maya on Linux, whose Python has no certifi). The CA variables and the CLI's CA add to
+the base, under ``ca_rules``. Verification is never turned off: a failure is ``Unreachable``.
 """
 
 from __future__ import annotations
 
 import base64
-import binascii
-import errno
 import http.client
 import json
 import logging
 import os
-import re
-import stat
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from symbiote_dcc import host_ssl
+from symbiote_dcc import ca_rules, host_ssl
+from symbiote_dcc.adapter import TrustBase
 from symbiote_dcc.settings import config_dir
 
 if TYPE_CHECKING:
@@ -33,31 +31,27 @@ if TYPE_CHECKING:
 else:
     ssl = host_ssl.require_ssl()  # a host whose Python can't load ssl fails here, with the reason
 
-# requests honoured REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE; each adds to certifi here.
-_BUNDLE_ENV_VARS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 logger = logging.getLogger(__name__)
-# A DCC may set these to a path that is not there (Maya 2027's GUI does). Each maps to whether its value names
-# the kind of path the variable needs. The panel's HTTPS and the microagent's environment both drop a dead one.
-CA_PATH_VARIABLES: Mapping[str, Callable[[str], bool]] = {
-    "SSL_CERT_FILE": os.path.isfile,
-    "SSL_CERT_DIR": os.path.isdir,
-}
+# A DCC may set these to a path that is not there (Maya 2027's GUI does). The panel's HTTPS and the
+# microagent's environment both drop a dead one (ca_rules.dead_ca_paths).
+CA_PATH_VARIABLES = ca_rules.CA_PATH_VARIABLES
+dead_ca_paths = ca_rules.dead_ca_paths
+# The fewest CA certificates the RHEL store may hold and still be the base.
+MIN_BASE_CAS = ca_rules.MIN_BASE_CAS
 _warned_dead: set[tuple[str, str]] = set()  # each dead path is named once per process, not on every fetch
+# The DCC this process runs in, as the artist reads it: a refused CA variable names its launcher. One DCC
+# per process; the panel sets it (use_dcc_name). Message text only, never a trust decision.
+_dcc_name = ["Maya"]
 
 
-def dead_ca_paths(environment: Mapping[str, str]) -> dict[str, str]:
-    """The CA path variables in ``environment`` whose value names nothing; an empty value is unset, not dead."""
-    dead = {}
-    for name, exists in CA_PATH_VARIABLES.items():
-        value = environment.get(name, "")
-        if value and not exists(value):
-            dead[name] = value
-    return dead
+def use_dcc_name(display_name: str) -> None:
+    """Name the DCC in the refusal of a CA variable its launcher may have set ("Your Houdini launcher ...")."""
+    _dcc_name[0] = display_name
 
 
 # The CLI's own CA: it replaces the profile's ca_cert (symbiote-cli's resolve_ca_cert).
-ENV_CA_CERT = "SYMBIOTE_CA_CERT"
-_CA_ENV_VARS = (*_BUNDLE_ENV_VARS, ENV_CA_CERT)
+ENV_CA_CERT = ca_rules.CLI_CA_VARIABLE
+_CA_ENV_VARS = (*ca_rules.BUNDLE_VARIABLES, ENV_CA_CERT)
 MAX_REPLY_BYTES = 1024 * 1024
 
 
@@ -67,6 +61,68 @@ class Unreachable(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+# What a refused server certificate means, by OpenSSL verify code, for the fix the artist is given.
+# 2, 19, 20: no trusted CA signs the chain, so the fix is a CA on this computer. 18: the server's
+# certificate signs itself. 79-94: a certificate in the chain (often the studio's CA) fails a check on its
+# extensions; Python 3.13's VERIFY_X509_STRICT adds most of these. Anything else (expired, wrong name, a
+# chain the server sends incomplete) is the server's certificate to fix.
+MISSING_CA, SELF_SIGNED, CHAIN, SERVER = "missing_ca", "self_signed", "chain", "server"
+_MISSING_CA_CODES = frozenset({2, 19, 20})
+_CHAIN_CODES = frozenset(range(79, 95))
+
+
+def refusal_kind(code: int | None) -> str:
+    if code in _MISSING_CA_CODES:
+        return MISSING_CA
+    if code == 18:
+        return SELF_SIGNED
+    if code in _CHAIN_CODES:
+        return CHAIN
+    return SERVER
+
+
+def certificate_refusal(host: str, kind: str, detail: str, base: TrustBase) -> str:
+    """The sentence for a refused server certificate: whose, why, and what to do. Never "can't reach"."""
+    detail = detail.rstrip(".")
+    if kind == MISSING_CA:
+        where = (
+            "install it with update-ca-trust or name it in this profile's ca_cert or in SYMBIOTE_CA_CERT"
+            if base == "rhel-store"
+            else "name it in this profile's ca_cert or in SYMBIOTE_CA_CERT"
+        )
+        return (
+            f"This computer doesn't trust the certificate of {host} ({detail}). "
+            f"Ask IT for your studio's CA certificate, and {where}. "
+            # A server that leaves out its intermediate gives the same code (20) as a missing CA.
+            "If it is already there, ask IT to check that the server sends its full certificate chain."
+        )
+    if kind == SELF_SIGNED:
+        return (
+            f"The certificate of {host} is self-signed ({detail}). "
+            "Ask IT for a server certificate signed by your studio's CA."
+        )
+    if kind == CHAIN:
+        return (
+            f"A certificate in the chain of {host} fails a required check ({detail}). "
+            "Ask IT to check your studio's CA certificate and the server's certificate."
+        )
+    return f"The certificate of {host} isn't valid ({detail}). Ask IT to fix the server's certificate."
+
+
+class CertificateRefused(Unreachable):
+    """The server answered, but its certificate failed verification. An ``Unreachable``, so every caller
+    that handles one still does; ``reason`` is the full sentence for the artist."""
+
+    def __init__(self, host: str, kind: str, detail: str, base: TrustBase) -> None:
+        super().__init__(certificate_refusal(host, kind, detail, base))
+        self.host, self.kind, self.detail = host, kind, detail
+
+
+def _certificate_refused(host: str, error: ssl.SSLCertVerificationError, base: TrustBase) -> CertificateRefused:
+    detail = getattr(error, "verify_message", None) or "certificate verify failed"
+    return CertificateRefused(host, refusal_kind(getattr(error, "verify_code", None)), detail, base)
 
 
 class BadReply(Exception):
@@ -107,138 +163,6 @@ def _load_tomllib() -> Any | None:
     return tomllib
 
 
-def _check_chain(start: Path, path: Path, source: str) -> None:
-    """Every directory from ``start`` up to the home directory or the root must be
-    ours (or root's) and not writable by others, as symbiote-cli's tls.py
-    ``_check_not_writable_by_others`` requires. A sticky directory (/tmp) is fine:
-    it only lets you replace your own entries."""
-    uid = os.getuid()
-    for target in [start, *start.parents]:
-        try:
-            st = target.stat()
-        except OSError as exc:
-            raise Unreachable(
-                f"Cannot inspect {target} while checking the CA file {path} (from {source}): {exc}"
-            ) from exc
-        if st.st_uid not in (uid, 0):
-            raise Unreachable(
-                f"{target} is owned by uid {st.st_uid}, not you: refusing to trust {path} (from {source})"
-            )
-        sticky_dir = stat.S_ISDIR(st.st_mode) and (st.st_mode & stat.S_ISVTX)
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_dir:
-            raise Unreachable(
-                f"{target} is writable by other users: refusing to trust {path} (from {source}). "
-                f"Fix with: chmod go-w {target}"
-            )
-        if target == Path.home() or target == target.parent:
-            break
-
-
-_BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]*?-----END CERTIFICATE-----")
-_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
-
-
-def _certificate_blocks(pem: bytes, path: Path, source: str) -> list[str]:
-    """Every ``CERTIFICATE`` block in the file, as ASCII text; refuse anything else.
-
-    Text outside the blocks (comments, UTF-8 labels as in p11-kit bundles) is ignored.
-    Any other block type (TRUSTED CERTIFICATE, a key) is refused, because loading
-    through ``cadata`` would silently drop it.
-    """
-    if b"PRIVATE KEY" in pem:
-        raise Unreachable(
-            f"{path} contains a PRIVATE KEY (from {source}). This looks like a server keypair, not a CA bundle."
-        )
-    begins = _BEGIN.findall(pem)
-    for kind in begins:
-        if kind != b"CERTIFICATE":
-            raise Unreachable(
-                f"{path} (from {source}) contains a {kind.decode('ascii')} block; only CERTIFICATE blocks are supported"
-            )
-    blocks = [block.decode("ascii") for block in _BLOCK.findall(pem)]
-    if not blocks:
-        raise Unreachable(f"{path} contains no certificate (from {source})")
-    if len(blocks) != len(begins):
-        raise Unreachable(f"{path} (from {source}) has a malformed CERTIFICATE block")
-    return blocks
-
-
-def _read_ca_file(value: str, source: str) -> tuple[str, Path, list[str]]:
-    """The certificate blocks of one extra CA file, after the CLI's file refusals.
-
-    ``_load_blocks`` then makes the CLI's is-a-CA check. The CLI also re-serialises each
-    certificate through ``cryptography``, which DCC Pythons don't ship; that alone isn't ported.
-    """
-    raw = Path(value.strip()).expanduser()
-    try:
-        path = raw.resolve()
-        st = os.stat(path)
-    except FileNotFoundError as exc:
-        raise Unreachable(f"CA certificate not found: {raw} (from {source})") from exc
-    except NotADirectoryError as exc:
-        raise Unreachable(f"CA certificate not found: {raw} (from {source})") from exc
-    except RuntimeError as exc:  # a symlink loop, before Python 3.13
-        raise Unreachable(f"CA certificate path {raw} loops through symlinks (from {source})") from exc
-    except OSError as exc:
-        raise Unreachable(
-            f"cannot inspect {raw} while validating the CA (from {source}): "
-            f"{errno.errorcode.get(exc.errno or 0, type(exc).__name__)}"
-        ) from exc
-    if not stat.S_ISREG(st.st_mode):
-        raise Unreachable(f"CA certificate is not a regular file: {path} (from {source})")
-    if os.name == "posix":  # the CLI skips this on Windows too: no ACL check
-        _check_chain(path, path, source)
-        _check_chain(raw, path, source)
-    try:
-        pem = path.read_bytes()
-    except OSError as exc:
-        raise Unreachable(f"CA certificate unreadable: {path} (from {source}): {exc.strerror}") from exc
-    return source, path, _certificate_blocks(pem, path, source)
-
-
-def _der(block: str, path: Path, source: str) -> bytes:
-    body = "".join(block.split("-----")[2].split())
-    try:
-        return base64.b64decode(body, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise Unreachable(f"{path} (from {source}) has a malformed CERTIFICATE block") from exc
-
-
-def _unique(blocks: list[str], path: Path, source: str) -> list[str]:
-    """One block per certificate: duplicates match on their DER bytes, not their wrapping."""
-    by_der: dict[bytes, str] = {}
-    for block in blocks:
-        by_der.setdefault(_der(block, path, source), block)
-    return list(by_der.values())
-
-
-def _load_blocks(context: ssl.SSLContext, source: str, path: Path, blocks: list[str]) -> None:
-    """Trust every block of one file, or refuse naming the file.
-
-    The blocks are first loaded into an empty context and counted, so a block OpenSSL
-    drops is noticed even when certifi already holds a duplicate of it, and a block that
-    is not a CA certificate (a server's own certificate) is refused, as the CLI does.
-    """
-    unique = _unique(blocks, path, source)
-    cadata = "".join(block + "\n" for block in unique)
-    try:
-        probe = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        probe.load_verify_locations(cadata=cadata)
-        stats = probe.cert_store_stats()
-        context.load_verify_locations(cadata=cadata)
-    except ssl.SSLError as exc:
-        raise Unreachable(f"CA certificate could not be loaded: {path} (from {source}): {type(exc).__name__}") from exc
-    if stats["x509"] != len(unique):
-        raise Unreachable(
-            f"Only {stats['x509']} of {len(unique)} certificates in {path} (from {source}) could be loaded"
-        )
-    if stats["x509_ca"] != stats["x509"]:
-        raise Unreachable(
-            f"{path} (from {source}) holds a certificate that is not a CA. "
-            f"Use the issuing CA, not the server's own certificate."
-        )
-
-
 def _profile_ca_cert(profile: str) -> str:
     """The profile's ``ca_cert`` from ``config.toml``, as ``symbiote-cli`` reads it
     (``[profile]`` section, key ``ca_cert``; client/config.py)."""
@@ -272,20 +196,68 @@ def _cli_ca_cert(profile: str) -> tuple[str, str]:
     return f"profile '{profile}'", _profile_ca_cert(profile)
 
 
-def tls_context(profile: str) -> ssl.SSLContext:
-    """A verifying context: certifi's bundle, plus each CA bundle variable, plus the CLI's CA."""
-    certifi = _load_certifi()
-    if certifi is None:
-        raise Unreachable("No CA bundle: this Python has no certifi")
-    dead = dead_ca_paths(os.environ)
-    _warn_dead(dead)
-    sources: list[tuple[str, str]] = [(name, os.environ.get(name, "")) for name in _BUNDLE_ENV_VARS if name not in dead]
-    sources.append(_cli_ca_cert(profile))
-    files = [_read_ca_file(value, source) for source, value in sources if value.strip()]
-    context = ssl.create_default_context(cafile=certifi.where())
-    for source, path, blocks in files:
-        _load_blocks(context, source, path, blocks)
+def tls_context(profile: str, base: TrustBase) -> ssl.SSLContext:
+    """A verifying context: the DCC's trust base, plus each CA bundle variable, plus the CLI's CA."""
+    if base == "certifi":
+        certifi = _load_certifi()
+        if certifi is None:
+            raise Unreachable("No CA bundle: this Python has no certifi")
+        context = ssl.create_default_context(cafile=certifi.where())
+    elif base == "rhel-store":
+        # R2: never create_default_context(cadata=...), which loads the default CAs (SSL_CERT_FILE
+        # included) when cadata is empty. load_verify_locations raises on an empty cadata.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # CERT_REQUIRED, check_hostname
+        _load_rhel_base(context)  # certifi is never imported
+    else:
+        raise ValueError(f"unknown trust base {base!r}")
+    _warn_dead(dead_ca_paths(os.environ))
+    for source, cadata in _added_pems(profile):
+        try:
+            context.load_verify_locations(cadata=cadata)
+        except ssl.SSLError as exc:
+            raise Unreachable(f"CA certificate could not be loaded (from {source}): {type(exc).__name__}") from exc
     return context
+
+
+def _rhel_base() -> str:
+    """The RHEL store's certificates as ``cadata`` text, read once through ``ca_rules``'s checks."""
+    try:
+        return ca_rules.rhel_store_pem(ssl, host_ssl.RHEL_CA_STORE)
+    except ca_rules.CaRefused as refused:
+        raise Unreachable(refused.reason) from refused
+
+
+def _load_rhel_base(context: ssl.SSLContext) -> None:
+    """Load the store into ``context``, and refuse unless OpenSSL holds every certificate (R2)."""
+    base = _rhel_base()
+    try:
+        context.load_verify_locations(cadata=base)
+    except ssl.SSLError as exc:
+        raise Unreachable(
+            f"No CA store: OpenSSL could not load {host_ssl.RHEL_CA_STORE}: {type(exc).__name__}"
+        ) from exc
+    count = base.count("-----BEGIN CERTIFICATE-----")
+    loaded = context.cert_store_stats()["x509"]
+    if loaded != count:
+        raise Unreachable(
+            f"No CA store: OpenSSL loaded {loaded} of the {count} certificates in {host_ssl.RHEL_CA_STORE}."
+        )
+
+
+def _added_pems(profile: str) -> list[tuple[str, str]]:
+    """``(source, cadata)`` of each CA added to the base: the bundle variables, then the CLI's CA.
+
+    Every file is read and checked before any is loaded, so a refusal leaves no context half built.
+    """
+    try:
+        pems = ca_rules.variable_pems(os.environ, ssl, _dcc_name[0])
+        source, value = _cli_ca_cert(profile)
+        if value.strip():
+            launcher = _dcc_name[0] if source == ENV_CA_CERT else None  # else the profile's ca_cert
+            pems.append((source, ca_rules.ca_file_pem(value, source, ssl, launcher=launcher)))
+    except ca_rules.CaRefused as refused:
+        raise Unreachable(refused.reason) from refused
+    return pems
 
 
 def _warn_dead(dead: Mapping[str, str]) -> None:
@@ -364,13 +336,14 @@ def post_json(
     payload: dict[str, Any],
     timeout: float,
     profile: str,
+    base: TrustBase,
     context: ssl.SSLContext | None = None,
     *,
     headers: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """POST ``payload`` as JSON. Returns ``(status, body)`` for every status.
 
-    HTTPS is verified with ``context``, or ``tls_context(profile)`` when none is given
+    HTTPS is verified with ``context``, or ``tls_context(profile, base)`` when none is given
     (a sign-in builds one and reuses it). Redirects are never followed. ``headers`` are
     sent besides the JSON content type (a panel session names the DCC in ``User-Agent``).
     """
@@ -384,20 +357,80 @@ def post_json(
         ),
         timeout,
         profile,
+        base,
         context,
     )
 
 
-def get_json(url: str, timeout: float, profile: str, bearer: str) -> tuple[int, dict[str, Any]]:
+def server_certificate(host: str, port: int, profile: str, base: TrustBase, timeout: float = 10.0) -> bytes:
+    """The server's certificate (DER), from a handshake verified by ``tls_context(profile, base)``.
+
+    The chat page's check of a certificate Chromium refused (chat_view): only a certificate this
+    context verifies, for this host name, comes back. A refusal is ``CertificateRefused`` with the
+    sign-in sentence; a CA problem or a connection failure is ``Unreachable``.
+
+    It reaches the server as sign-in does: through the proxy ``urllib`` would use for this host
+    (``HTTPS_PROXY``, ``NO_PROXY``), with a CONNECT tunnel from ``http.client``, as ``urllib`` makes
+    it. Chromium uses that proxy too, so all three see the same server (measured 2026-12-07: a
+    direct check failed behind a proxy while sign-in and the chat page went through it).
+    """
+    context = tls_context(profile, base)
+    proxy = _https_proxy(host, port)
+    try:
+        if proxy is None:
+            connection = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+        else:
+            hostport, headers = proxy
+            connection = http.client.HTTPSConnection(hostport, timeout=timeout, context=context)
+            connection.set_tunnel(host, port, headers)  # TLS is with ``host``, checked as ``host``
+        try:
+            connection.connect()
+            tls = connection.sock
+            if not isinstance(tls, ssl.SSLSocket):
+                raise Unreachable(f"{host}:{port}: no TLS connection")
+            der = tls.getpeercert(binary_form=True)
+        finally:
+            connection.close()
+    except ssl.SSLCertVerificationError as exc:
+        raise _certificate_refused(host, exc, base) from exc
+    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        via = f" (through the proxy {proxy[0]})" if proxy else ""
+        raise Unreachable(f"{host}:{port}{via}: {getattr(exc, 'strerror', None) or exc}") from exc
+    if not der:
+        raise Unreachable(f"{host}:{port} sent no certificate")
+    return der
+
+
+def _https_proxy(host: str, port: int) -> tuple[str, dict[str, str]] | None:
+    """The proxy ``urllib``'s ProxyHandler would use for ``https://host:port``, and its tunnel headers.
+
+    The same sources and rules as sign-in's opener: ``getproxies()`` for the "https" scheme,
+    ``proxy_bypass`` on the request's host (with its port when not 443), and Basic credentials from
+    the proxy URL sent as ``Proxy-Authorization`` on the CONNECT.
+    """
+    url = urllib.request.getproxies().get("https")
+    request_host = host if port == 443 else f"{host}:{port}"
+    if not url or urllib.request.proxy_bypass(request_host):
+        return None
+    _scheme, user, password, hostport = urllib.request._parse_proxy(url)  # type: ignore[attr-defined]
+    headers = {}
+    if user and password:
+        pair = f"{urllib.parse.unquote(user)}:{urllib.parse.unquote(password)}"
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode("ascii")
+    return hostport, headers
+
+
+def get_json(url: str, timeout: float, profile: str, base: TrustBase, bearer: str) -> tuple[int, dict[str, Any]]:
     """GET ``url`` with ``bearer`` as the Authorization token. Returns ``(status, body)`` for every status.
 
-    HTTPS is verified with ``tls_context(profile)``, as a sign-in is. Redirects are never followed.
+    HTTPS is verified with ``tls_context(profile, base)``, as a sign-in is. Redirects are never followed.
     """
     return _request_json(
         url,
         lambda: urllib.request.Request(url, headers={"Authorization": f"Bearer {bearer}"}, method="GET"),
         timeout,
         profile,
+        base,
         None,
     )
 
@@ -407,15 +440,18 @@ def _request_json(
     build: Callable[[], urllib.request.Request],
     timeout: float,
     profile: str,
+    base: TrustBase,
     context: ssl.SSLContext | None,
 ) -> tuple[int, dict[str, Any]]:
     try:
         request = build()
         if context is None and url.lower().startswith("https:"):
-            context = tls_context(profile)
+            context = tls_context(profile, base)
         status, content_type, body = _exchange(request, timeout, context)
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise _certificate_refused(urllib.parse.urlsplit(url).hostname or url, reason, base) from exc
         raise Unreachable(reason if isinstance(reason, str) else type(reason).__name__) from exc
     except http.client.HTTPException as exc:
         raise Unreachable(f"{type(exc).__name__}: the connection broke mid-reply") from exc

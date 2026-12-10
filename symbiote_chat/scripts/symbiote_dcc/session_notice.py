@@ -54,11 +54,14 @@ _REFUSALS = {
 def refusal_notice(answer: SessionAnswer) -> tuple[str, tuple[str, ...]]:
     """The message and actions for an answer that opened no chat (anything but OK or ENDED).
 
-    Anything without its own copy is "can't reach", with the detail after it and a Retry.
+    Anything without its own copy is "can't reach", with the detail after it and a Retry; a refused
+    certificate is its own sentence (the server was reached), with a Retry.
     """
     message = _REFUSALS.get(answer.outcome)
     if message is not None:
         return message, ()
+    if answer.certificate:
+        return answer.detail, (RETRY,)
     return (f"{UNREACHABLE}: {answer.detail}" if answer.detail else UNREACHABLE), (RETRY,)
 
 
